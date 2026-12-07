@@ -128,7 +128,17 @@ async function runTests() {
   {
     const host = makeHost(() => mockResponse({ error: 'Unauthorized' }, 401));
     const result = await plugin.test(baseConfig(), host);
-    ok('test handles authentication failure', result.success === false && result.error.includes('Authentication failed'));
+    ok('test handles authentication failure on /api/health', result.success === false && result.error.includes('Authentication failed'));
+  }
+
+  {
+    const host = makeHost((url) => {
+      if (url.includes('/api/health')) return mockResponse(HEALTH);
+      if (url.includes('/api/status')) return mockResponse({ error: 'Unauthorized' }, 401);
+      return mockResponse({});
+    });
+    const result = await plugin.test(baseConfig(), host);
+    ok('test handles authentication failure on /api/status', result.success === false && result.error.includes('Authentication failed'));
   }
 
   console.log('\n--- 3. Search (search) ---');
@@ -151,6 +161,54 @@ async function runTests() {
     ok('release has direct downloadUrl if provided', typeof first.downloadUrl === 'string');
     ok('freeleech marked true', first.freeleech === true);
     ok('extra payload preserved for resolveFile', first.extra?.releasePayload?.source_id === 'md5-abcdef123456');
+  }
+
+  {
+    // Search edge cases: missing scheme in baseUrl, audiobook default format, string size, deduplication
+    const host = makeHost((url) => {
+      if (url.includes('/api/metadata/search')) {
+        return mockResponse({
+          books: [
+            { provider: 'openlibrary', provider_id: 'OL1', title: 'Project Hail Mary', authors: ['Andy Weir'] },
+            { provider: 'openlibrary', provider_id: 'OL2', title: 'Project Hail Mary', authors: ['Andy Weir'] },
+          ],
+        });
+      }
+      if (url.includes('/api/releases')) {
+        return mockResponse([
+          { id: 'rel-a', source_id: 'dup-1', source: 'audiobookbay', title: 'Project Hail Mary', size: '350.5 MB', seeders: 12 },
+        ]);
+      }
+      return mockResponse([]);
+    });
+
+    const releases = await plugin.search(
+      { title: 'Project Hail Mary', author: 'Andy Weir', mediaKind: 'audiobook', limit: 10 },
+      baseConfig({ baseUrl: 'shelfmark:8084' }),
+      host
+    );
+    ok('normalizes baseUrl without scheme', host.calls[0].url.startsWith('http://shelfmark:8084/'));
+    ok('deduplicates releases with same source and source_id', releases.length === 1);
+    ok('parses human-readable size string', releases[0].sizeBytes === Math.round(350.5 * 1024 * 1024));
+    ok('defaults audiobook payload format to m4b when omitted', JSON.parse(releases[0].guid).format === 'm4b');
+    ok('preserves numeric seeders when provided', releases[0].seeders === 12);
+  }
+
+  {
+    // Search fails fast on 401 from /api/releases
+    const host = makeHost((url) => {
+      if (url.includes('/api/metadata/search')) return mockResponse(META_SEARCH);
+      if (url.includes('/api/releases')) return mockResponse({ error: 'Unauthorized' }, 401);
+      return mockResponse([]);
+    });
+
+    let caught = null;
+    try {
+      await plugin.search({ title: 'Dune', mediaKind: 'ebook' }, baseConfig(), host);
+    } catch (err) {
+      caught = err;
+    }
+    ok('search fails with unauthorized when /api/releases returns 401', caught?.code === 'unauthorized');
   }
 
   console.log('\n--- 4. Download Resolution (resolveFile) ---');
@@ -180,8 +238,8 @@ async function runTests() {
 
     const resolved = await plugin.resolveFile(release, baseConfig(), host);
     ok('resolves local download URL from Shelfmark proxy', resolved.url.includes('/api/localdownload?id=md5-abcdef123456'));
-    ok('includes api_key query param when apiKey is configured', resolved.url.includes('api_key=test-secret-key-12345'));
-    ok('forwards headers with auth', resolved.headers?.['X-Api-Key'] === 'test-secret-key-12345');
+    ok('does not leak api_key in query string', !resolved.url.includes('api_key='));
+    ok('forwards headers with auth', resolved.headers?.['X-Api-Key'] === 'test-secret-key-12345' && resolved.headers?.['Authorization'] === 'Bearer test-secret-key-12345');
     ok('sets Accept to */* for binary download', resolved.headers?.['Accept'] === '*/*');
     ok('resolves valid fileName', resolved.fileName === 'Dune Frank Herbert.epub');
     ok('preserves format', resolved.format === 'epub');
@@ -256,7 +314,7 @@ async function runTests() {
 
     const resolved = await plugin.resolveFile(release, baseConfig(), host);
     ok('matches task by queuedTaskId', resolved.url.includes('id=custom-queue-999'));
-    ok('appends api_key query param to localdownload URL', resolved.url.includes('api_key=test-secret-key-12345'));
+    ok('does not append api_key query param to localdownload URL', !resolved.url.includes('api_key='));
     ok('sets wildcard Accept header for binary download', resolved.headers?.Accept === '*/*');
     ok('recovers format from guid when release.format is null', resolved.format === 'mobi' && resolved.fileName === 'Dune.mobi');
   }
@@ -286,7 +344,134 @@ async function runTests() {
     }
 
     const elapsed = Date.now() - start;
-    ok('aborts polling immediately on signal abort', caughtErr?.code === 'cancelled' && elapsed < 1000);
+    ok('aborts polling immediately on signal abort with valid timeout code', caughtErr?.code === 'timeout' && elapsed < 1000);
+  }
+
+  {
+    // Mode F: Ignores older failed entry with same source_id when queuedTaskId is present, and resolves immediately without initial 2.5s sleep
+    const host = makeHost((url) => {
+      if (url.includes('/api/releases/download')) return mockResponse({ task_id: 'retry-task-2' });
+      if (url.includes('/api/status')) {
+        return mockResponse({
+          complete: {
+            'retry-task-2': { id: 'retry-task-2', source_id: 'md5-retry-1', title: 'Dune' },
+          },
+          error: {
+            'old-failed-1': { id: 'old-failed-1', source_id: 'md5-retry-1', error: 'Old transient failure' },
+          },
+        });
+      }
+      return mockResponse({});
+    });
+
+    const release = {
+      guid: JSON.stringify({ source: 'annas_archive', source_id: 'md5-retry-1', title: 'Dune', format: 'epub' }),
+      title: 'Dune',
+    };
+
+    const start = Date.now();
+    const resolved = await plugin.resolveFile(release, baseConfig(), host);
+    const elapsed = Date.now() - start;
+    ok('ignores old failed task with same source_id when queuedTaskId differs', resolved.url.includes('id=retry-task-2'));
+    ok('checks /api/status immediately without 2.5s initial sleep', elapsed < 500);
+  }
+
+  {
+    // Mode G: Fails when queuedTaskId itself is in error state, and handles 401 on /api/releases/download
+    const host = makeHost((url) => {
+      if (url.includes('/api/releases/download')) return mockResponse({ task_id: 'fail-task-1' });
+      if (url.includes('/api/status')) {
+        return mockResponse({
+          complete: {},
+          error: {
+            'fail-task-1': { id: 'fail-task-1', error: 'Mirror returned 404' },
+          },
+        });
+      }
+      return mockResponse({});
+    });
+
+    const release = {
+      guid: JSON.stringify({ source: 'libgen', source_id: 'lg-fail', title: 'Dune', format: 'epub' }),
+      title: 'Dune',
+    };
+
+    let caught = null;
+    try {
+      await plugin.resolveFile(release, baseConfig(), host);
+    } catch (err) {
+      caught = err;
+    }
+    ok('throws error when queuedTaskId fails in /api/status', caught?.code === 'error' && caught.message.includes('Mirror returned 404'));
+
+    const authHost = makeHost(() => mockResponse({ error: 'Unauthorized' }, 401));
+    let authErr = null;
+    try {
+      await plugin.resolveFile(release, baseConfig(), authHost);
+    } catch (err) {
+      authErr = err;
+    }
+    ok('throws unauthorized when /api/releases/download returns 401', authErr?.code === 'unauthorized');
+  }
+
+  {
+    // Mode H: Search title-only fallback, MARC author normalization, and isbn13s pass-through
+    let metaCalls = 0;
+    const host = makeHost((url) => {
+      if (url.includes('/api/metadata/search')) {
+        metaCalls += 1;
+        if (metaCalls === 1) return mockResponse({ books: [] });
+        return mockResponse({
+          books: [{ provider: 'openlibrary', provider_id: 'OL1984', title: '1984', authors: ['Orwell, George, 1903-1950'] }],
+        });
+      }
+      if (url.includes('/api/releases')) {
+        return mockResponse([{ id: 'rel-1984', source_id: 'aa-1984', source: 'annas_archive', title: '1984', format: 'epub' }]);
+      }
+      return mockResponse([]);
+    });
+
+    const releases = await plugin.search(
+      { title: '1984', author: 'Orwell, George, 1903-1950', isbn13s: ['978-0-452-28423-4'], mediaKind: 'ebook' },
+      baseConfig(),
+      host
+    );
+    ok('falls back to title-only metadata search when title+author returns empty', metaCalls === 2 && releases.length === 1);
+    ok('normalizes MARC author name in release', releases[0].author === 'George Orwell');
+    ok('passes isbn13 to /api/releases and emits isbn on release', host.calls[2].url.includes('isbn=9780452284234') && releases[0].isbn === '9780452284234');
+    ok('does not pass unsupported signal property to host.fetch', !('signal' in host.calls[0].options));
+  }
+
+  {
+    // Mode I: Adopts existing active task when POST /api/releases/download returns 500 already in queue, and skips stale 404 localdownload
+    let statusCalls = 0;
+    const host = makeHost((url, options) => {
+      if (url.includes('/api/localdownload') && options.method === 'HEAD') {
+        return mockResponse({ error: 'File not found' }, 404);
+      }
+      if (url.includes('/api/releases/download')) {
+        return mockResponse({ error: 'Release is already in the download queue' }, 500);
+      }
+      if (url.includes('/api/status')) {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return mockResponse({ complete: { 'stale-1': { source_id: 'md5-dup', title: 'Dune' } }, active: {} });
+        }
+        if (statusCalls === 2) {
+          return mockResponse({ active: { 'existing-77': { id: 'existing-77', source_id: 'md5-dup' } }, complete: {} });
+        }
+        return mockResponse({ complete: { 'existing-77': { id: 'existing-77', source_id: 'md5-dup' } }, active: {} });
+      }
+      return mockResponse({});
+    });
+
+    const release = {
+      guid: JSON.stringify({ source: 'annas_archive', source_id: 'md5-dup', title: 'Dune', format: 'epub' }),
+      title: 'Dune',
+    };
+
+    const resolved = await plugin.resolveFile(release, baseConfig(), host);
+    ok('re-queues if pre-check /api/localdownload returns 404 and adopts task on 500 duplicate queue', resolved.url.includes('id=existing-77'));
   }
 
   console.log(`\nResults: ${pass} passed, ${fail} failed.\n`);

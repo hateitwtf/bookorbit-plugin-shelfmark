@@ -11,7 +11,7 @@
  * Single-file and dependency-free following BookOrbit's indexer plugin specification.
  */
 
-const USER_AGENT = 'BookOrbit-Shelfmark-Plugin/1.0.3';
+const USER_AGENT = 'BookOrbit-Shelfmark-Plugin/1.0.4';
 
 /** Fallback maximum number of releases to return per search. */
 const MAX_RESULTS = 25;
@@ -21,7 +21,7 @@ const FORMAT_PREFERENCE = ['epub', 'mobi', 'azw3', 'pdf', 'm4b', 'mp3'];
 
 export default {
   apiVersion: 1,
-  version: '1.0.3',
+  version: '1.0.4',
   update: {
     manifestUrl: 'https://raw.githubusercontent.com/hateitwtf/bookorbit-plugin-shelfmark/main/updates/shelfmark.json',
     ed25519PublicKey: 'CZDs4fE6KQAYxn_xkPUAfITp-n0vVECZ-WjVCu7h-e4',
@@ -56,7 +56,7 @@ export default {
       key: 'releaseSource',
       type: 'string',
       label: 'Release Source',
-      hint: 'Release source to query: all (both Libgen and Anna\'s Archive), libgen, or direct_download.',
+      hint: 'Release source to query: all, libgen, direct_download, prowlarr, or audiobookbay.',
       default: 'all',
     },
     {
@@ -88,10 +88,7 @@ export default {
       const headers = makeHeaders(config);
 
       // Verify basic connectivity and health endpoint
-      const response = await host.fetch(`${baseUrl}/api/health`, {
-        headers,
-        signal,
-      });
+      const response = await safeHostFetch(host, `${baseUrl}/api/health`, { headers }, signal);
 
       if (response.status === 401 || response.status === 403) {
         return {
@@ -108,10 +105,14 @@ export default {
       }
 
       // Check if config or status endpoint is accessible
-      const statusRes = await host.fetch(`${baseUrl}/api/status`, {
-        headers,
-        signal,
-      });
+      const statusRes = await safeHostFetch(host, `${baseUrl}/api/status`, { headers }, signal);
+
+      if (statusRes.status === 401 || statusRes.status === 403) {
+        return {
+          success: false,
+          error: 'Authentication failed. Check your Shelfmark API key.',
+        };
+      }
 
       if (!statusRes.ok) {
         return {
@@ -145,103 +146,141 @@ export default {
     const baseUrl = cleanUrl(config.baseUrl);
     const headers = makeHeaders(config);
     const contentType = query.mediaKind === 'audiobook' ? 'audiobook' : 'ebook';
+    const isbn = extractIsbn(query);
+    const cleanTitle = String(query.title || '').trim();
+    const cleanAuthor = normalizeAuthor(query.author);
 
-    // Build the query string using host helper or fallback
-    const searchText = host.buildSearchText
+    // Build the query string using host helper or normalized fallback
+    const searchText = host.buildSearchText && !cleanAuthor && !cleanTitle
       ? host.buildSearchText(query)
-      : [query.title, query.author].filter(Boolean).join(' ').trim();
+      : [cleanTitle, cleanAuthor].filter(Boolean).join(' ').trim();
 
-    if (!searchText) {
+    if (!searchText && !isbn) {
       return [];
     }
 
-    // Step 1: Query Shelfmark metadata search
-    const metadataUrl = new URL(`${baseUrl}/api/metadata/search`);
-    metadataUrl.searchParams.set('query', searchText);
-    metadataUrl.searchParams.set('content_type', contentType);
-    metadataUrl.searchParams.set('limit', '5');
+    // Step 1: Query Shelfmark metadata search (with title-only fallback if author query returns empty)
+    const fetchMetadata = async (q) => {
+      const metadataUrl = new URL(`${baseUrl}/api/metadata/search`);
+      metadataUrl.searchParams.set('query', q);
+      metadataUrl.searchParams.set('content_type', contentType);
+      metadataUrl.searchParams.set('limit', '5');
 
-    let metaRes;
-    try {
-      metaRes = await host.fetch(metadataUrl.href, { headers, signal });
-    } catch (err) {
-      if (signal?.aborted) return [];
-      throw host.fail('unreachable', `Failed to connect to Shelfmark: ${err.message}`);
-    }
-
-    if (!metaRes.ok) {
-      if (metaRes.status === 401 || metaRes.status === 403) {
-        throw host.fail('unauthorized', 'Shelfmark rejected authentication. Verify API key.');
+      let metaRes;
+      try {
+        metaRes = await safeHostFetch(host, metadataUrl.href, { headers }, signal);
+      } catch (err) {
+        if (signal?.aborted) return null;
+        throw host.fail('unreachable', `Failed to connect to Shelfmark: ${err.message}`);
       }
-      throw host.fail('error', `Shelfmark search returned HTTP ${metaRes.status}`);
-    }
 
-    const metaData = await metaRes.json().catch(() => ({ books: [] }));
-    const books = Array.isArray(metaData.books) ? metaData.books : [];
+      if (!metaRes.ok) {
+        if (metaRes.status === 401 || metaRes.status === 403) {
+          throw host.fail('unauthorized', 'Shelfmark rejected authentication. Verify API key.');
+        }
+        throw host.fail('error', `Shelfmark search returned HTTP ${metaRes.status}`);
+      }
+
+      const metaData = await metaRes.json().catch(() => ({ books: [] }));
+      return Array.isArray(metaData.books) ? metaData.books : [];
+    };
+
+    let books = await fetchMetadata(searchText || isbn);
+    if (books === null) return [];
+    if (books.length === 0 && cleanAuthor && cleanTitle) {
+      books = await fetchMetadata(cleanTitle);
+      if (books === null) return [];
+    }
 
     if (books.length === 0) {
       return [];
     }
 
     const preferredFormat = (config.settings?.preferFormat || 'epub').toLowerCase();
+    const defaultFormat = contentType === 'audiobook' ? 'm4b' : 'epub';
     const source = (config.settings?.releaseSource || 'all').toLowerCase();
     const releases = [];
+    const seenKeys = new Set();
     const maxResults = query.limit || MAX_RESULTS;
 
-    // Step 2: Search available download releases across top book metadata matches
-    for (const book of books.slice(0, 2)) {
-      if (signal?.aborted) break;
+    // Step 2: Search available download releases across top book metadata matches in parallel
+    const targetBooks = books.slice(0, 2);
+    const releaseResults = await Promise.allSettled(
+      targetBooks.map(async (book) => {
+        const releasesUrl = new URL(`${baseUrl}/api/releases`);
+        releasesUrl.searchParams.set('provider', book.provider);
+        releasesUrl.searchParams.set('book_id', book.provider_id);
+        releasesUrl.searchParams.set('title', book.title || cleanTitle || '');
+        releasesUrl.searchParams.set('author', normalizeAuthor(book.authors && book.authors[0]) || cleanAuthor || '');
+        releasesUrl.searchParams.set('content_type', contentType);
+        const bookIsbn = extractIsbn(book) || isbn;
+        if (bookIsbn) {
+          releasesUrl.searchParams.set('isbn', bookIsbn);
+        }
+        if (source && source !== 'all') {
+          releasesUrl.searchParams.set('source', source);
+        }
 
-      const releasesUrl = new URL(`${baseUrl}/api/releases`);
-      releasesUrl.searchParams.set('provider', book.provider);
-      releasesUrl.searchParams.set('book_id', book.provider_id);
-      releasesUrl.searchParams.set('title', book.title || query.title || '');
-      releasesUrl.searchParams.set('author', (book.authors && book.authors[0]) || query.author || '');
-      releasesUrl.searchParams.set('content_type', contentType);
-      if (source && source !== 'all') {
-        releasesUrl.searchParams.set('source', source);
-      }
+        const relRes = await safeHostFetch(host, releasesUrl.href, { headers }, signal);
+        if (relRes.status === 401 || relRes.status === 403) {
+          throw host.fail('unauthorized', 'Shelfmark rejected authentication. Verify API key.');
+        }
+        if (!relRes.ok) {
+          return { book, foundReleases: [] };
+        }
 
-      let relRes;
-      try {
-        relRes = await host.fetch(releasesUrl.href, { headers, signal });
-      } catch (err) {
-        if (signal?.aborted) break;
+        const relData = await relRes.json().catch(() => ({ releases: [] }));
+        const foundReleases = Array.isArray(relData)
+          ? relData
+          : Array.isArray(relData.releases)
+            ? relData.releases
+            : [];
+
+        return { book, foundReleases };
+      })
+    );
+
+    for (const outcome of releaseResults) {
+      if (outcome.status === 'rejected') {
+        if (outcome.reason?.code === 'unauthorized') {
+          throw outcome.reason;
+        }
         continue;
       }
 
-      if (!relRes.ok) continue;
-
-      const relData = await relRes.json().catch(() => ({ releases: [] }));
-      const foundReleases = Array.isArray(relData)
-        ? relData
-        : Array.isArray(relData.releases)
-          ? relData.releases
-          : [];
-
+      const { book, foundReleases } = outcome.value;
       for (const rel of foundReleases) {
+        const rawSourceId = rel.source_id || rel.id;
+        const dedupeKey = rawSourceId ? `${rel.source || ''}:${rawSourceId}` : null;
+        if (dedupeKey) {
+          if (seenKeys.has(dedupeKey)) continue;
+          seenKeys.add(dedupeKey);
+        }
+
         const rawFormat = (rel.format || rel.extension || '').toLowerCase().replace(/^\./, '');
-        const sizeBytes = toNumber(rel.size_bytes || rel.sizeBytes || rel.size);
+        const sizeBytes = parseSizeBytes(rel.size_bytes ?? rel.sizeBytes ?? rel.size);
         const directUrl = rel.download_url || rel.downloadUrl || rel.url || null;
+        const releaseIsbn = extractIsbn(rel) || extractIsbn(book) || isbn || null;
 
         const payload = {
           source: rel.source,
-          source_id: rel.source_id || rel.id,
-          title: rel.title || book.title || query.title,
-          format: rawFormat || 'epub',
+          source_id: rawSourceId,
+          title: rel.title || book.title || cleanTitle,
+          format: rawFormat || defaultFormat,
         };
 
         // Standard BookOrbit release record.
         // We pack the payload into guid so BookOrbit's candidate sanitizer preserves it.
         releases.push({
           guid: JSON.stringify(payload),
-          title: rel.title || book.title || query.title,
-          bookTitle: book.title || query.title,
-          author: (book.authors && book.authors.join(', ')) || query.author || null,
+          title: rel.title || book.title || cleanTitle,
+          bookTitle: book.title || cleanTitle,
+          author: (book.authors && book.authors.map(normalizeAuthor).filter(Boolean).join(', ')) || cleanAuthor || null,
+          isbn: releaseIsbn,
           format: rawFormat || null,
           sizeBytes,
-          seeders: null,
-          leechers: null,
+          seeders: toNumber(rel.seeders),
+          leechers: toNumber(rel.leechers),
           downloadUrl: directUrl,
           freeleech: true,
           primaryFileCount: 1,
@@ -249,7 +288,7 @@ export default {
             releasePayload: payload,
             bookMetadata: book,
             source: rel.source,
-            sourceId: rel.source_id || rel.id,
+            sourceId: rawSourceId,
           },
         });
       }
@@ -273,7 +312,6 @@ export default {
   async resolveFile(release, config, host, signal) {
     const baseUrl = cleanUrl(config.baseUrl);
     const headers = makeHeaders(config);
-    const apiKey = config.settings?.apiKey;
     const downloadViaShelfmark = config.settings?.downloadViaShelfmark !== false;
     const directUrl = release.downloadUrl;
 
@@ -312,123 +350,190 @@ export default {
       throw host.fail('error', `Release data for "${release.title}" is missing download information.`);
     }
 
-    // Step 1: Queue the download in Shelfmark
-    let queueRes;
-    try {
-      queueRes = await host.fetch(`${baseUrl}/api/releases/download`, {
-        method: 'POST',
-        headers: {
-          ...headers,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
-        signal,
-      });
-    } catch (err) {
-      if (signal?.aborted) {
-        throw host.fail('cancelled', 'Download request was cancelled.');
-      }
-      throw host.fail('unreachable', `Could not trigger download in Shelfmark: ${err.message}`);
-    }
-
-    if (!queueRes.ok) {
-      const errBody = await queueRes.text().catch(() => '');
-      throw host.fail('error', `Shelfmark download request failed (${queueRes.status}): ${errBody}`);
-    }
-
-    const queueData = await queueRes.json().catch(() => ({}));
-    const queuedTaskId = queueData.task_id || queueData.taskId || queueData.id || null;
-
-    // Step 2: Poll status until task is completed
     const rawSourceId = payload.source_id || payload.id;
     const sourceId = rawSourceId ? String(rawSourceId) : null;
-    const timeoutSec = toNumber(config.settings?.pollTimeoutSeconds) || 180;
+    const rawTimeout = toNumber(config.settings?.pollTimeoutSeconds);
+    const timeoutSec = rawTimeout !== null ? Math.max(5, rawTimeout) : 180;
     const startTime = Date.now();
+
+    let queuedTaskId = null;
     let completedTaskId = null;
+    const initialFailedIds = new Set();
 
-    while (Date.now() - startTime < timeoutSec * 1000) {
-      if (signal?.aborted) {
-        throw host.fail('cancelled', 'Download resolution was aborted.');
-      }
+    const makeLocalResult = (taskId) => ({
+      url: `${baseUrl}/api/localdownload?id=${encodeURIComponent(taskId)}`,
+      headers: { ...headers, Accept: '*/*' },
+      fileName,
+      sizeBytes: release.sizeBytes,
+      format: resolvedFormat,
+    });
 
-      await sleep(2500, signal);
-
-      if (signal?.aborted) {
-        throw host.fail('cancelled', 'Download resolution was aborted.');
-      }
-
-      try {
-        const statusRes = await host.fetch(`${baseUrl}/api/status`, { headers, signal });
-        if (!statusRes.ok) continue;
-
-        const statusData = await statusRes.json().catch(() => ({}));
-        // Shelfmark uses "complete" and "error" in its status response
-        const completed = statusData.complete || statusData.completed || {};
-        const failed = statusData.error || statusData.failed || {};
-
-        // Helper to match a task entry against our queued task or payload
-        const isTargetTask = (taskId, task) => {
-          if (
-            queuedTaskId &&
-            (taskId === String(queuedTaskId) ||
-              String(task.id) === String(queuedTaskId) ||
-              String(task.task_id) === String(queuedTaskId))
-          ) {
-            return true;
-          }
-          if (
-            sourceId &&
-            (taskId === sourceId || String(task.source_id) === sourceId || String(task.id) === sourceId)
-          ) {
-            return true;
-          }
-          // Fallback if Shelfmark task object lacks source_id and queue didn't return task_id
-          if (!queuedTaskId && !task.source_id && task.title && task.title === payload.title) {
-            const taskFormat = (task.format || '').toLowerCase();
-            return !taskFormat || !payload.format || taskFormat === payload.format.toLowerCase();
-          }
+    const matchTask = (taskId, task, strictTaskId) => {
+      if (strictTaskId) {
+        const target = String(strictTaskId);
+        if (
+          taskId === target ||
+          String(task?.id) === target ||
+          String(task?.task_id) === target
+        ) {
+          return true;
+        }
+        if (task?.task_id || task?.id) {
           return false;
-        };
+        }
+      }
+      if (
+        sourceId &&
+        (taskId === sourceId || String(task?.source_id) === sourceId || String(task?.id) === sourceId)
+      ) {
+        return true;
+      }
+      if (!task?.source_id && task?.title && task.title === payload.title) {
+        const taskFormat = (task.format || '').toLowerCase();
+        return !taskFormat || !payload.format || taskFormat === payload.format.toLowerCase();
+      }
+      return false;
+    };
 
-        // Look for matching task in completed list
-        for (const [taskId, task] of Object.entries(completed)) {
-          if (isTargetTask(taskId, task)) {
-            completedTaskId = taskId;
-            break;
+    const getActiveBuckets = (statusData) => [
+      statusData.active,
+      statusData.queued,
+      statusData.downloading,
+      statusData.resolving,
+    ].filter((b) => b && typeof b === 'object');
+
+    // Step 0: Pre-check /api/status to snapshot historical failures and adopt active/completed tasks
+    try {
+      const preStatusRes = await safeHostFetch(host, `${baseUrl}/api/status`, { headers }, signal);
+      if (preStatusRes.ok) {
+        const preData = await preStatusRes.json().catch(() => ({}));
+        const preFailed = preData.error || preData.failed || {};
+        for (const tid of Object.keys(preFailed)) {
+          initialFailedIds.add(tid);
+        }
+
+        const preCompleted = preData.complete || preData.completed || {};
+        for (const [taskId, task] of Object.entries(preCompleted)) {
+          if (matchTask(taskId, task, null)) {
+            const checkUrl = `${baseUrl}/api/localdownload?id=${encodeURIComponent(taskId)}`;
+            const headRes = await safeHostFetch(host, checkUrl, { method: 'HEAD', headers }, signal).catch(() => null);
+            if (headRes && (headRes.ok || headRes.status === 405)) {
+              return makeLocalResult(taskId);
+            }
           }
         }
 
-        if (completedTaskId) break;
+        for (const bucket of getActiveBuckets(preData)) {
+          for (const [taskId, task] of Object.entries(bucket)) {
+            if (matchTask(taskId, task, null)) {
+              queuedTaskId = task?.task_id || task?.id || taskId;
+              break;
+            }
+          }
+          if (queuedTaskId) break;
+        }
+      }
+    } catch (_) {
+      if (signal?.aborted) {
+        throw host.fail('timeout', 'Download resolution was aborted.');
+      }
+    }
 
-        // Check if task failed
-        for (const [taskId, task] of Object.entries(failed)) {
-          if (isTargetTask(taskId, task)) {
-            const reason = task.error || task.status || 'unknown error';
-            throw host.fail('error', `Shelfmark reported download failed: ${reason}`);
+    // Step 1: Queue the download in Shelfmark if not already adopted
+    if (!queuedTaskId) {
+      let queueRes;
+      try {
+        queueRes = await safeHostFetch(host, `${baseUrl}/api/releases/download`, {
+          method: 'POST',
+          headers: {
+            ...headers,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        }, signal);
+      } catch (err) {
+        if (signal?.aborted) {
+          throw host.fail('timeout', 'Download request was cancelled.');
+        }
+        throw host.fail('unreachable', `Could not trigger download in Shelfmark: ${err.message}`);
+      }
+
+      if (!queueRes.ok) {
+        if (queueRes.status === 401 || queueRes.status === 403) {
+          throw host.fail('unauthorized', 'Shelfmark rejected authentication. Verify API key.');
+        }
+        const errBody = await queueRes.text().catch(() => '');
+        // Recover from duplicate queue error by adopting the existing task from /api/status
+        if (queueRes.status === 500 && /already in the download queue/i.test(errBody)) {
+          const retryStatusRes = await safeHostFetch(host, `${baseUrl}/api/status`, { headers }, signal).catch(() => null);
+          if (retryStatusRes?.ok) {
+            const retryData = await retryStatusRes.json().catch(() => ({}));
+            for (const bucket of getActiveBuckets(retryData)) {
+              for (const [taskId, task] of Object.entries(bucket)) {
+                if (matchTask(taskId, task, null)) {
+                  queuedTaskId = task?.task_id || task?.id || taskId;
+                  break;
+                }
+              }
+              if (queuedTaskId) break;
+            }
+          }
+        }
+        if (!queuedTaskId) {
+          throw host.fail('error', `Shelfmark download request failed (${queueRes.status}): ${errBody}`);
+        }
+      } else {
+        const queueData = await queueRes.json().catch(() => ({}));
+        queuedTaskId = queueData.task_id || queueData.taskId || queueData.id || null;
+      }
+    }
+
+    // Step 2: Poll status until task is completed
+    while (Date.now() - startTime < timeoutSec * 1000) {
+      if (signal?.aborted) {
+        throw host.fail('timeout', 'Download resolution was aborted.');
+      }
+
+      try {
+        const statusRes = await safeHostFetch(host, `${baseUrl}/api/status`, { headers }, signal);
+        if (statusRes.ok) {
+          const statusData = await statusRes.json().catch(() => ({}));
+          const completed = statusData.complete || statusData.completed || {};
+          const failed = statusData.error || statusData.failed || {};
+
+          for (const [taskId, task] of Object.entries(completed)) {
+            if (matchTask(taskId, task, queuedTaskId)) {
+              completedTaskId = taskId;
+              break;
+            }
+          }
+
+          if (completedTaskId) break;
+
+          for (const [taskId, task] of Object.entries(failed)) {
+            if (initialFailedIds.has(taskId) && taskId !== String(queuedTaskId)) {
+              continue;
+            }
+            if (matchTask(taskId, task, queuedTaskId)) {
+              const reason = task?.error || task?.status || 'unknown error';
+              throw host.fail('error', `Shelfmark reported download failed: ${reason}`);
+            }
           }
         }
       } catch (pollErr) {
         if (pollErr.code) throw pollErr; // Re-throw host.fail
         if (signal?.aborted) {
-          throw host.fail('cancelled', 'Download resolution was aborted.');
+          throw host.fail('timeout', 'Download resolution was aborted.');
         }
         // Transient network issue while polling, retry
       }
+
+      await sleep(2500, signal);
     }
 
     // If completed in Shelfmark, return local download proxy URL
     if (completedTaskId) {
-      let downloadUrl = `${baseUrl}/api/localdownload?id=${encodeURIComponent(completedTaskId)}`;
-      if (apiKey) {
-        downloadUrl += `&api_key=${encodeURIComponent(apiKey)}`;
-      }
-      return {
-        url: downloadUrl,
-        headers: { ...headers, Accept: '*/*' },
-        fileName,
-        sizeBytes: release.sizeBytes,
-        format: resolvedFormat,
-      };
+      return makeLocalResult(completedTaskId);
     }
 
     throw host.fail(
@@ -442,7 +547,9 @@ export default {
 
 function cleanUrl(url) {
   if (!url) return 'http://localhost:8084';
-  return String(url).trim().replace(/\/+$/, '');
+  const trimmed = String(url).trim().replace(/\/+$/, '');
+  if (!trimmed) return 'http://localhost:8084';
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
 }
 
 function makeHeaders(config) {
@@ -480,6 +587,75 @@ function toNumber(val) {
   if (val === undefined || val === null || val === '') return null;
   const num = Number(val);
   return Number.isFinite(num) ? num : null;
+}
+
+function parseSizeBytes(val) {
+  const direct = toNumber(val);
+  if (direct !== null) return direct;
+  if (typeof val !== 'string') return null;
+
+  const match = val.trim().match(/^(\d+(?:[.,]\d+)?)\s*(B|KB|KiB|MB|MiB|GB|GiB)$/i);
+  if (!match) return null;
+
+  const amount = Number(match[1].replace(',', '.'));
+  if (!Number.isFinite(amount)) return null;
+
+  const unit = match[2].toUpperCase();
+  const multipliers = {
+    B: 1,
+    KB: 1024,
+    KIB: 1024,
+    MB: 1024 ** 2,
+    MIB: 1024 ** 2,
+    GB: 1024 ** 3,
+    GIB: 1024 ** 3,
+  };
+  return Math.round(amount * (multipliers[unit] || 1));
+}
+
+function safeHostFetch(host, url, options = {}, signal) {
+  if (signal?.aborted) {
+    return Promise.reject(new Error('Aborted'));
+  }
+  const fetchPromise = host.fetch(url, options);
+  if (!signal || typeof signal.addEventListener !== 'function') {
+    return fetchPromise;
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(new Error('Aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    fetchPromise.then(
+      (res) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(res);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+function normalizeAuthor(author) {
+  if (!author) return '';
+  let cleaned = String(author)
+    .replace(/,\s*(?:\d{4}\s*-\s*(?:\d{4})?|(?:b\.|d\.|ca\.|fl\.)\s*\d{4})\s*\.?$/i, '')
+    .trim();
+  // Flip "Last, First" when there is a single comma
+  const parts = cleaned.split(',');
+  if (parts.length === 2 && parts[0].trim() && parts[1].trim()) {
+    cleaned = `${parts[1].trim()} ${parts[0].trim()}`;
+  }
+  return cleaned.replace(/\s+/g, ' ').trim();
+}
+
+function extractIsbn(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  const raw = obj.isbn13 || (Array.isArray(obj.isbn13s) ? obj.isbn13s[0] : null) || obj.isbn || obj.isbn10 || null;
+  if (!raw) return null;
+  const digits = String(raw).replace(/[^0-9Xx]/g, '');
+  return digits.length === 10 || digits.length === 13 ? digits : null;
 }
 
 function sleep(ms, signal) {

@@ -121,7 +121,7 @@ The download timeout is configured directly in BookOrbit's settings without need
      - **Base URL:** The URL of your Shelfmark server (e.g. `http://shelfmark:8084` or `http://192.168.1.100:8084`).
      - **Shelfmark API Key:** The key configured in Shelfmark (`SHELFMARK_API_KEY`). Optional if Shelfmark authentication is disabled.
      - **Preferred Format:** Priority book format (`epub`, `mobi`, `pdf`, `azw3`, `m4b`, etc.).
-     - **Release Source:** `all` (searches all configured sources), `libgen`, or `direct_download`.
+     - **Release Source:** `all` (searches all configured sources), `libgen`, `direct_download`, `prowlarr`, or `audiobookbay`.
      - **Download via Shelfmark:** Enabled by default (routes downloads through Shelfmark's queue).
      - **Download Wait Timeout:** Maximum time in seconds to wait for Shelfmark to finish downloading before timing out (default: `180`).
    - Click **Test** to verify connection, then click **Save**.
