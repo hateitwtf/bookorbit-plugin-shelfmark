@@ -33,12 +33,14 @@ A fresh Shelfmark installation requires a few settings before searches can work:
   - **Audiobooks (AudiobookBay / Prowlarr):** For audiobook requests, enable **Settings > AudiobookBay** (`ABB_ENABLED=true`, `ABB_HOSTNAME=audiobookbay.lu`) or configure Prowlarr indexers under the Audiobook category (`3030`).
   - **Keep Challenge Solver Warm:** In **Settings > Cloudflare Bypass**, set **Bypasser Idle Timeout** (`BYPASS_BROWSER_IDLE_TIMEOUT`) to `1800` (30 minutes). This prevents Shelfmark from terminating its headless browser helper after 3 minutes of inactivity.
 
-* **API Key:**
+* **API Key & Local Downloads:**
   Generate a key (`openssl rand -base64 32`) and pass it to your Shelfmark container environment:
   ```yaml
   environment:
     - SHELFMARK_API_KEY=your_generated_secret_key
   ```
+  > [!IMPORTANT]
+  > **Auth Limitation on `/api/localdownload`:** BookOrbit's `DirectDownloadService` currently does not forward custom HTTP headers (`X-Api-Key` / `Authorization`) when fetching the resolved file URL. If your Shelfmark instance enforces authentication (`AUTH_METHOD` is not `none`), search and queueing will succeed, but the final download from `/api/localdownload` will fail with `HTTP 401`. For Shelfmark-managed downloads, run Shelfmark with `AUTH_METHOD=none` on a trusted private Docker/LAN network (or inject the API key header via an internal reverse proxy).
 
 ---
 

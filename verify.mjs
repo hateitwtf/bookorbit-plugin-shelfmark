@@ -474,6 +474,150 @@ async function runTests() {
     ok('re-queues if pre-check /api/localdownload returns 404 and adopts task on 500 duplicate queue', resolved.url.includes('id=existing-77'));
   }
 
+  {
+    // Mode J: buildSearchText strips edition qualifiers with normalized MARC author, and enriches candidate metadata
+    const host = makeHost((url) => {
+      if (url.includes('/api/metadata/search')) {
+        return mockResponse({
+          books: [{ provider: 'hardcover', provider_id: 'hc-1', title: 'Dune', authors: ['Herbert, Frank, 1920-1986'] }],
+        });
+      }
+      if (url.includes('/api/releases')) {
+        return mockResponse({
+          releases: [
+            {
+              source_id: 'prw-1',
+              source: 'prowlarr',
+              title: 'Dune [M4B]',
+              format: 'm4b',
+              language: 'en',
+              info_url: 'https://tracker.example/details/1',
+              download_url: 'https://tracker.example/dl/1.torrent',
+              protocol: 'torrent',
+              peers: '15/4',
+              downloads: 42,
+              extra: {
+                narrator: 'Scott Brick, Orlagh Cassidy',
+                series_name: 'Dune',
+                series_position: '1',
+                publish_date: '2020-01-01T00:00:00Z',
+                abridged: false,
+              },
+            },
+          ],
+        });
+      }
+      return mockResponse([]);
+    });
+
+    // Override buildSearchText to simulate BookOrbit's real stripEditionQualifiers behavior
+    host.buildSearchText = (q) =>
+      [q.title.replace(/[([{][^)\]}]*[)\]}]/g, ' ').replace(/\s+/g, ' ').trim(), q.author].filter(Boolean).join(' ');
+
+    const releases = await plugin.search(
+      { title: 'Dune (Unabridged)', author: 'Herbert, Frank, 1920-1986', mediaKind: 'audiobook', limit: 10 },
+      baseConfig(),
+      host
+    );
+
+    const metaQuery = new URL(host.calls[0].url).searchParams.get('query');
+    ok('calls host.buildSearchText with normalized author and stripped edition qualifiers', metaQuery === 'Dune Frank Herbert');
+    ok('maps language, infoUrl, grabs, narrators, series, peers, and abridged',
+      releases[0].language === 'en' &&
+      releases[0].infoUrl === 'https://tracker.example/details/1' &&
+      releases[0].grabs === 42 &&
+      releases[0].seeders === 15 &&
+      releases[0].leechers === 4 &&
+      releases[0].narrators?.length === 2 &&
+      releases[0].series?.[0]?.name === 'Dune' &&
+      releases[0].series?.[0]?.position === '1' &&
+      releases[0].abridged === false
+    );
+    const parsedGuid = JSON.parse(releases[0].guid);
+    ok('keeps download_url out of guid while preserving content_type and protocol',
+      !('download_url' in parsedGuid) && parsedGuid.content_type === 'audiobook' && parsedGuid.protocol === 'torrent'
+    );
+
+    // Direct download fast-path must NOT bypass Shelfmark for torrent protocol
+    let torrentDownloadBody = null;
+    let dlStatusCalls = 0;
+    const dlHost = makeHost((url, options) => {
+      if (url.includes('/api/localdownload') && options.method === 'HEAD') {
+        return mockResponse({ error: 'Not found' }, 404);
+      }
+      if (url.includes('/api/releases/download')) {
+        torrentDownloadBody = JSON.parse(options.body);
+        return mockResponse({ status: 'queued', priority: 0 });
+      }
+      if (url.includes('/api/status')) {
+        dlStatusCalls += 1;
+        if (dlStatusCalls === 1) return mockResponse({ complete: {} });
+        return mockResponse({ complete: { 'prw-1': { id: 'prw-1', source_id: 'prw-1' } } });
+      }
+      return mockResponse({});
+    });
+    await plugin.resolveFile(releases[0], baseConfig({ settings: { downloadViaShelfmark: false } }), dlHost);
+    ok('does not direct-download torrent protocol when downloadViaShelfmark is false', torrentDownloadBody !== null);
+    ok('enriches POST /api/releases/download with download_url and info_url from release',
+      torrentDownloadBody?.download_url === 'https://tracker.example/dl/1.torrent' &&
+      torrentDownloadBody?.info_url === 'https://tracker.example/details/1' &&
+      torrentDownloadBody?.content_type === 'audiobook'
+    );
+  }
+
+  {
+    // Mode K: Retried task with same source_id (no task_id returned) clears initialFailedIds when seen active and catches new error
+    let statusCalls = 0;
+    const host = makeHost((url) => {
+      if (url.includes('/api/releases/download')) return mockResponse({ status: 'queued', priority: 0 });
+      if (url.includes('/api/status')) {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return mockResponse({ error: { 'same-id': { source_id: 'same-id', error: 'Old error' } } });
+        }
+        if (statusCalls === 2) {
+          return mockResponse({ queued: { 'same-id': { source_id: 'same-id' } }, error: {} });
+        }
+        return mockResponse({ error: { 'same-id': { source_id: 'same-id', error: 'New failure' } } });
+      }
+      return mockResponse({});
+    });
+
+    const release = {
+      guid: JSON.stringify({ source: 'direct_download', source_id: 'same-id', title: 'Dune', format: 'epub' }),
+      title: 'Dune',
+    };
+
+    let caught = null;
+    try {
+      await plugin.resolveFile(release, baseConfig({ settings: { pollTimeoutSeconds: 10 } }), host);
+    } catch (err) {
+      caught = err;
+    }
+    ok('catches new failure on retried source_id after it re-enters active queue',
+      caught?.code === 'error' && caught.message.includes('New failure')
+    );
+  }
+
+  {
+    // Mode L: All /api/releases calls returning 503 throws error instead of silent empty array
+    const host = makeHost((url) => {
+      if (url.includes('/api/metadata/search')) return mockResponse(META_SEARCH);
+      if (url.includes('/api/releases')) return mockResponse({ error: 'All sources timed out' }, 503);
+      return mockResponse([]);
+    });
+
+    let caught = null;
+    try {
+      await plugin.search({ title: 'Dune', mediaKind: 'ebook' }, baseConfig(), host);
+    } catch (err) {
+      caught = err;
+    }
+    ok('throws error when all /api/releases queries return 503',
+      caught?.code === 'error' && caught.message.includes('All sources timed out')
+    );
+  }
+
   console.log(`\nResults: ${pass} passed, ${fail} failed.\n`);
   if (fail > 0) {
     process.exit(1);
